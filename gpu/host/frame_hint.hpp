@@ -356,12 +356,34 @@ class FrameHint {
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
+    // When frames transition from fitting within target (e.g. light Home Screen drags with GPU
+    // clocks held low) into sustained active overruns (e.g. heavy blur passes in App Library),
+    // `resume` is false. Notify PowerHAL once per cooldown so GPU clocks ramp immediately.
+    bool spike = false;
+    if (resume) {
+      overrun_streak_ = 0;
+    } else if (active && drawn && actual_ns < kSecondNs && effective_target > 0) {
+      if (actual_ns > effective_target + effective_target / 2) {
+        if (++overrun_streak_ >= kSpikeStreak &&
+            (last_spike_at_ < 0 || now - last_spike_at_ >= kSpikeCooldownNs)) {
+          spike = true;
+          overrun_streak_ = 0;
+          last_spike_at_ = now;
+        }
+      } else if (actual_ns <= effective_target) {
+        overrun_streak_ = 0;
+      }
+    }
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    auto send = [&](void* session, int64_t duration) {
+    auto send = [&](void* session, int64_t duration, bool is_host) {
       if (!session) return 0;
-      if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session, true, true, "idroid-resume");
+      if (seams_.notify_workload_increase) {
+        if (resume)
+          seams_.notify_workload_increase(session, true, true, "idroid-resume");
+        else if (spike && is_host)
+          seams_.notify_workload_increase(session, true, true, "idroid-spike");
+      }
       return seams_.report(session, duration);
     };
     int64_t guest_ns = reported_ns;
@@ -374,8 +396,8 @@ class FrameHint {
         if (cpu > reported_ns) ++guest_bounds_;
       }
     }
-    send(session_, reported_ns);
-    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
+    send(session_, reported_ns, true);
+    if (send(guest_session_, guest_ns, false) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
 
@@ -421,6 +443,8 @@ class FrameHint {
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int kSpikeStreak = 3;
+  static constexpr int64_t kSpikeCooldownNs = 500000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
   // within the 128-byte (32-id) vendor field.
@@ -1105,6 +1129,8 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
+  int overrun_streak_ = 0;
+  int64_t last_spike_at_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;

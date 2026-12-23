@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity <noreply@github.com>
+Date: Wed, 23 Dec 2026 06:44:12 +0000
+Subject: [PATCH] Runtime: use INPUT_ATTACHMENT transient backing when
+ use_inputs overrides feedback_loop
+
+On PowerVR 26.1@6967606 (DriverBug::MultisampleTileRead), feedback_loop and
+tile_image_color_read remain true globally while multisampled colour targets
+route through core.use_inputs(sample_count) (INPUT_ATTACHMENT + GENERAL layout).
+transient_plan() previously forwarded raw (feedback_loop, tile_image_color_read)
+to transient_usage_candidates(), leaving multisampled Memoryless targets with
+attachment reads pooled instead of LAZILY_ALLOCATED transient memory.
+
+Forward (core.feedback_loop && !core.use_inputs(samples), core.tile_reads(samples))
+so transient planning matches the main usage selection in planned().
+
+Upstream-Status: Pending
+Signed-off-by: Antigravity <noreply@github.com>
+---
+ .../metal2vulkan-runtime/src/tests/memoryless_transient.rs  | 4 ++++
+ crates/metal2vulkan-runtime/src/texture.rs                  | 6 +++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+index c47ee4cb587576f0447a059220a9bacec32063d3..20cf46b139061bace7eb6f68c941db5c6729ba77 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+@@ -71,6 +71,10 @@ fn transient_usage_and_candidates_enforce_vuid_and_backing_guards() {
+     let msaa = mk(TT::Type2DMultisample, PF::BGRA8UnormSRGB, 4);
+     assert!(c(&msaa, (false, false))[0].is_some_and(|(u, _)| valid_transient_image_usage(u)));
+     assert!(c(&msaa, (true, true)) == [None, None]);
++    // When `use_inputs(samples)` overrides `feedback_loop` (e.g. `DriverBug::MultisampleTileRead`),
++    // `transient_plan` passes `(false, false)` so multisampled targets take `INPUT_ATTACHMENT` in
++    // `GENERAL` layout instead of staying pooled.
++    assert!(c(&msaa, (false, false)) == [Some((ci, L::GENERAL)), None]);
+ 
+     let depth = mk(TT::Type2D, PF::Depth32FloatStencil8, 1);
+     for feedback_loop in [false, true] {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 9ac05c04e1ae32e4dac065f17ea1c998ddc2017e..dba8e24023e23f088908831f54c8c1bd4069dd9c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5851,7 +5851,11 @@ fn transient_plan(
+     plan: &Plan,
+ ) -> Option<Plan> {
+     let lazy = effective_lazily_allocated(core);
+-    let reads = (core.feedback_loop, core.tile_image_color_read);
++    let samples = d.sample_count;
++    let reads = (
++        core.feedback_loop && !core.use_inputs(samples),
++        core.tile_reads(samples),
++    );
+     for (usage, home) in transient_usage_candidates(d, usage, lazy, reads, plan)
+         .into_iter()
+         .flatten()

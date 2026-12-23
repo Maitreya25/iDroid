@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity <noreply@github.com>
+Date: Wed, 23 Dec 2026 06:44:12 +0000
+Subject: [PATCH] Runtime: allow inline dynamic rendering discard for
+ uninterrupted passes
+
+On drivers where secondary command buffers inheriting dynamic rendering are
+disabled (DriverBug::SecondaryInDynamicRendering, such as PowerVR 26.1@6967606
+on Pixel 10 / Pixel 10 Pro / Pixel 11 Pro), ordinary drawing passes fell back
+to Pass::begin() with DiscardMask::EMPTY. That forced VK_ATTACHMENT_STORE_OP_STORE
+on every discardable Memoryless scratch attachment and reverted scissor-bounded
+renderArea to full screen reach via area_for_stores().
+
+Add RenderPassDescriptor::uninterrupted_hint (default false). When the caller
+guarantees no late store-action override or post-draw interruption, and the
+pass is single-sample dynamic rendering on a device with coherent tile reads or
+rasterization order, begin_inline_discard() emits DONT_CARE stores and keeps the
+narrowed renderArea directly on the primary command buffer with no secondary.
+
+Bump RUNTIME_VERSION to 2662 and update api_signatures.tsv for the added
+RenderPassDescriptor.uninterrupted_hint field (additive for consumers using
+Default or struct update syntax; exhaustive struct literals must add the field).
+
+Upstream-Status: Pending
+Signed-off-by: Antigravity <noreply@github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 10 +++++++++
+ .../src/render_encoder.rs                     | 21 +++++++++++++++++++
+ .../src/tests/memoryless.rs                   |  4 ++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  1 +
+ 5 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 44e1ba4bc2fe1b9bdf2c70974adc8de0215ac1b0..277ae0d6a65751c1cbc1e43304476a594b7bac42 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -499,6 +499,13 @@ pub struct RenderPassDescriptor {
+     /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
+     /// upgrades on demand.
+     pub prefer_own_inputs: bool,
++    /// No Metal counterpart: optional Vulkan hint that the caller verified this pass will not
++    /// trigger any late store-action change, memory barrier, tile dispatch, indirect command
++    /// buffer, or post-draw interruption after rendering begins. When dynamic rendering cannot use
++    /// deferred secondary command buffers (`DriverBug::SecondaryInDynamicRendering`), allows
++    /// omitting discardable `Memoryless` stores and keeping the narrowed `render_area_hint`
++    /// directly on the primary command buffer. Leaving this `false` is always safe.
++    pub uninterrupted_hint: bool,
+ }
+ 
+ impl RenderPassDescriptor {
+@@ -1201,6 +1208,8 @@ pub(crate) struct Pass {
+     pub(crate) objects: Option<crate::render_pass::Begun>,
+     /// Discardable `Memoryless` attachments whose final store may be omitted when uninterrupted.
+     pub(crate) discard: DiscardMask,
++    /// Caller verified this pass will not trigger a late store override or post-draw interruption.
++    pub(crate) uninterrupted_hint: bool,
+ }
+ 
+ #[cfg(test)]
+@@ -1962,6 +1971,7 @@ impl Pass {
+             positions: None,
+             objects: None,
+             discard: DiscardMask::EMPTY,
++            uninterrupted_hint: d.uninterrupted_hint,
+         };
+         let colors = pass.colors.iter().flatten();
+         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 70d77d921ca089d166d2bdd1d6d40f9d67514a3a..7734d34766f2cc7b9b912be9ede91ece9cd4a84b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6881,6 +6881,27 @@ impl RenderCommandEncoder {
+         if let Some(secondary) = secondary {
+             self.command = secondary;
+             self.deferred = Some(Deferred::MayDiscard);
++        } else if !self.core.secondary_in_dynamic_rendering
++            && self.discard_allowed
++            && !self.pass.discard.is_empty()
++            && self.pass.objects.is_none()
++            && self.pass.uninterrupted_hint
++            && self.pass.samples == vk::SampleCountFlags::TYPE_1
++            && (self.core.tile_reads(self.pass.samples.as_raw()) || self.core.raster_order)
++        {
++            // SAFETY: as `begin`, and `uninterrupted_hint` guarantees no late store override or
++            // interruption after this rendering begins.
++            let mask = unsafe {
++                self.pass
++                    .begin_inline_discard(&self.core.device, self.command)
++            };
++            if let Some(trace) = self
++                .building
++                .as_mut()
++                .and_then(|building| building.pass_trace())
++            {
++                trace.discard(mask);
++            }
+         } else {
+             // SAFETY: the command buffer records outside any rendering, which the encoder's begin
+             // left so, and keeps each attachment's texture until it retires; each attachment, and
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 4c130b4910d6d343a586278205b79175fe98ecd9..69bc63e3ed09d1087c8dc5da139c4c6a755e1de8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -146,6 +146,10 @@ mod on_device {
+                     crate::pass::Pass::check(device.core(), desc).unwrap()
+                 };
+                 let p = check(&clipped);
++                assert!(!p.uninterrupted_hint);
++                let mut uninterrupted = clipped.clone();
++                uninterrupted.uninterrupted_hint = true;
++                assert!(check(&uninterrupted).uninterrupted_hint);
+                 let area = p.area_for_stores(p.discard);
+                 assert_eq!(
+                     (
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 3f3cfecc8273f30cf56cb063f7da5e565b88c533..95e589d2ceb6376868b340d848ea1ede6e849fa8 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2661;
++pub const RUNTIME_VERSION: u32 = 2662;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 45d8c8f3f87f733200c87fe3501316188eaa69aa..a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2031,6 +2031,7 @@ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_height	pub render
+ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_width	pub render_target_width: u32
+ field	metal2vulkan-runtime::RenderPassDescriptor.sample_positions	pub sample_positions: Vec<crate::SamplePosition>
+ field	metal2vulkan-runtime::RenderPassDescriptor.stencil_attachment	pub stencil_attachment: RenderPassStencilAttachmentDescriptor
++field	metal2vulkan-runtime::RenderPassDescriptor.uninterrupted_hint	pub uninterrupted_hint: bool
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_buffer	pub visibility_result_buffer: Option<Buffer>
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_type	pub visibility_result_type: VisibilityResultType
+ field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.clear_stencil	pub clear_stencil: u32

@@ -1,0 +1,755 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:20:20 +0000
+Subject: [PATCH] cmdbuf: batch over-buffer read uploads and scan multi-draw
+ uninterrupted passes
+
+Add Buffer::{is_managed,is_heap_placed}, Texture::{is_copied_over,is_heap_placed}, RenderPipeline::uninterrupted_safe, and RenderEncoder::prepare_read_textures to the platform traits and rt_platform.
+
+Extend render_pass_hints into render_pass_scan so framing_op:
+- collects unique read-only fragment texture IDs bound before the first barrier, store/resolve change, unsafe resource op, or pipeline without uninterrupted_safe(), and batches any copied-over uploads ahead of vkCmdBeginRendering via prepare_read_textures() so newly updated over-buffer layers do not split TBDR render passes mid-frame;
+- flags multi-draw passes (draw_count > 1) as multi_uninterrupted when all drawn pipelines are uninterrupted_safe(), no useResource/useHeap/tile/object/mesh/patch ops appear, and no bound buffer is managed/heap-placed or texture heap-placed, letting prepare_read_textures() confirm uninterrupted_hint once the runtime verifies no linked heaps, no pending over writebacks, and no attachment/resolve aliasing.
+
+Add unit tests covering multi-draw uninterrupted acceptance, unsafe pipeline/texture/buffer rejection, useResources rejection, and pre-pass read_textures collection.
+
+Upstream-Status: Pending
+Signed-off-by: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
+---
+ .../src/core/platform/render.rs               |  11 +
+ .../src/core/platform/resource.rs             |  23 ++
+ .../src/rt_platform/buffer.rs                 |   8 +
+ .../src/rt_platform/render.rs                 |  21 ++
+ .../src/rt_platform/render_pipeline.rs        |   4 +
+ .../src/rt_platform/texture.rs                |   8 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 285 +++++++++++++++---
+ .../reims-vgpu/src/graphics/decode/render.rs  | 188 ++++++++++++
+ 8 files changed, 502 insertions(+), 46 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/render.rs b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+index 845d9d85b86bf759ba52a8c18b820335c596ba59..be12be6d50265a9b98a1e893a390d946c731104b 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+@@ -832,4 +832,15 @@ pub trait RenderEncoder<P: Platform>: Handle {
+     /// Declared on MTLRenderCommandEncoder (protocol).
+     /// A zero-argument getter: a raise dies at the send (4.2 item 3).
+     fn tile_width(&self) -> u64;
++    /// No Metal counterpart: batches buffer-to-image copies for read-only over-buffer textures
++    /// before the pass's rendering begins, and optionally confirms `uninterrupted_hint` on a
++    /// pre-scanned multi-draw pass when the runtime has no linked heaps, pending `over` writebacks,
++    /// or copied-over attachments.
++    fn prepare_read_textures(
++        &self,
++        _textures: &[P::Texture],
++        _confirm_uninterrupted: bool,
++    ) -> RaiseResult<()> {
++        Ok(())
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index cbd7fd2194fba9e6df5415090c2b2f9f0636e38b..465a9ada6a70a1e80db5c6237b7a4188637a9e8d 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -138,6 +138,14 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
+     fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
+         None
+     }
++    /// No Metal counterpart: whether this buffer holds a Managed device copy.
++    fn is_managed(&self) -> bool {
++        false
++    }
++    /// No Metal counterpart: whether this buffer is placed inside a heap.
++    fn is_heap_placed(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: whether a texture of `descriptor`, of one level, over the buffer's
+     /// bytes from `offset`, rows `bytes_per_row` apart, as [`Buffer::new_texture`] makes one,
+     /// lies in place over them, reading and writing them as they lie: `Some(false)` where the
+@@ -451,6 +459,15 @@ pub trait Texture<P: Platform>: GpuResource<P> {
+         let _ = onto;
+         None
+     }
++    /// No Metal counterpart: whether this texture lives in a separate image over a buffer of no
++    /// device copy whose bytes are copied in/out on demand.
++    fn is_copied_over(&self) -> bool {
++        false
++    }
++    /// No Metal counterpart: whether this texture is placed inside a heap.
++    fn is_heap_placed(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// `MTLHeap` (with `MTLHeapSPI`). Not an `MTLResource`: its purgeable state, storage mode and
+@@ -680,6 +697,12 @@ pub trait RenderPipeline: Handle {
+     fn uses_own_inputs(&self) -> bool {
+         false
+     }
++    /// No Metal counterpart: whether draws with this pipeline cannot trigger a mid-pass
++    /// interruption for unbound memory, memory writes, vertex-stage hazards, tessellation,
++    /// subpass input upgrades, or two-plane attachment fetches.
++    fn uninterrupted_safe(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: the second step of the state's make, as
+     /// [`ComputePipeline::finish`] is a compute state's, run once on the thread that made it
+     /// before the state is stored for the guest's draws, or kept for the display's
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index dcc53849f750ba6e08a8a3659e0e40cdfd670193..3d3d819ec1b5b1357e1f669c15ebd84d37586bd7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3299,6 +3299,14 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+         self.host_contents()
+     }
+ 
++    fn is_managed(&self) -> bool {
++        self.rt().is_managed()
++    }
++
++    fn is_heap_placed(&self) -> bool {
++        self.rt().is_heap_placed()
++    }
++
+     /// Of a Managed buffer, rt's, which copies the range into its device copy at the next commit;
+     /// a range past the buffer changes nothing, counted, where Metal's validation aborts. Over a
+     /// copy of host pages, on a GPU where rt keeps a device copy, the range's bytes are first
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 2bf0b11e70c7b5eb28ce9ce5e3a7b619f13a4205..83de4301d7202fb2de339c9712dcc56caa10dfa8 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1529,6 +1529,27 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+         refuse(Unbuilt::RenderPass, "tileWidth");
+         0
+     }
++
++    fn prepare_read_textures(
++        &self,
++        textures: &[RtObj<RtTexture>],
++        confirm_uninterrupted: bool,
++    ) -> RaiseResult<()> {
++        let held = self.open.lock();
++        let mut open = held.borrow_mut();
++        let Some(e) = open.rt.as_mut() else {
++            return Ok(());
++        };
++        if textures.is_empty() && !confirm_uninterrupted {
++            return Ok(());
++        }
++        let guards: Vec<_> = textures.iter().map(|t| t.rt()).collect();
++        let refs: Vec<&rt::Texture> = guards.iter().map(|g| &**g).collect();
++        if let Err(error) = e.prepare_read_textures(&refs, confirm_uninterrupted) {
++            super::unbuilt::rt_refused("prepareReadTextures", &error);
++        }
++        Ok(())
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 7bba3f88006b04fefd5fd316fa7e1d87ff6d7afc..6d2168901fa1e69d5f0aaf9edc964ca6941e40c9 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -627,6 +627,10 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+         self.rt.uses_own_inputs()
+     }
+ 
++    fn uninterrupted_safe(&self) -> bool {
++        self.rt.uninterrupted_safe()
++    }
++
+     /// The driver's creates of the state's main pipelines (its content's triangle or patch
+     /// class, and the line or point class its `inputPrimitiveTopology` names), which rt's make of
+     /// the state (`make`) leaves to `RenderPipelineState::finish_pipeline`, on this thread, as a
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 5959b400f04b7d5b3554f059a22a1dea5cef6ab3..982f91014bb99c88986f6ee97a0552afdaf14130 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1649,6 +1649,14 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
+         u64::from(self.rt().descriptor().depth)
+     }
+ 
++    fn is_copied_over(&self) -> bool {
++        self.rt().is_copied_over()
++    }
++
++    fn is_heap_placed(&self) -> bool {
++        self.rt().is_heap_placed()
++    }
++
+     /// rt's `Texture::did_modify_data`: a tiled texture's (rt's tiled form) next use committed
+     /// after the call takes the buffer's bytes again, its levels past the first made from them;
+     /// of a texture over a Managed buffer, rt's `did_modify_range` of its rows; nothing for any
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index bcde9eed5e79e9b26485579ff78df2dd31fd3623..7ee83eca464dcea40b531c8a964bc62be13b7555 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4556,25 +4556,61 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     built => built?,
+                 };
+-                let hints = render_pass_hints(rest, |id| {
+-                    use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
+-                    self.get_render_pipeline(id)
+-                        .ok()
+-                        .flatten()
+-                        .is_some_and(|p| p.uses_own_inputs())
+-                });
+-                if let Some(hint) = hints.render_area {
++                let scan = render_pass_scan(
++                    rest,
++                    |id| {
++                        use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++                        self.get_render_pipeline(id)
++                            .ok()
++                            .flatten()
++                            .map(|p| (p.uses_own_inputs(), p.uninterrupted_safe()))
++                            .unwrap_or((false, false))
++                    },
++                    |id| {
++                        use reims_vgpu_vulkan::core::platform::resource::Texture as _;
++                        self.get_texture(id)
++                            .ok()
++                            .flatten()
++                            .is_some_and(|t| !t.is_heap_placed())
++                    },
++                    |id| {
++                        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++                        self.get_buffer(id)
++                            .ok()
++                            .flatten()
++                            .is_some_and(|b| !b.is_managed() && !b.is_heap_placed())
++                    },
++                );
++                if let Some(hint) = scan.hints.render_area {
+                     pass.set_render_area_hint(hint);
+                 }
+-                if hints.prefer_own_inputs {
++                if scan.hints.prefer_own_inputs {
+                     pass.set_prefer_own_inputs(true);
+                 }
+-                if hints.uninterrupted {
++                if scan.hints.uninterrupted {
+                     pass.set_uninterrupted_hint(true);
+                 }
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
++                        if scan.multi_uninterrupted || !scan.read_textures.is_empty() {
++                            use reims_vgpu_vulkan::core::platform::resource::Texture as _;
++                            let mut textures: Vec<P::Texture> = Vec::new();
++                            let mut confirm = scan.multi_uninterrupted;
++                            for id in scan.read_textures {
++                                match self.get_texture(id) {
++                                    Ok(Some(tex)) => {
++                                        if confirm || tex.is_copied_over() {
++                                            textures.push(tex.clone_ref());
++                                        }
++                                    }
++                                    _ => confirm = false,
++                                }
++                            }
++                            if confirm || !textures.is_empty() {
++                                let _ = enc.prepare_read_textures(&textures, confirm);
++                            }
++                        }
+                         super::work::render_encoder(self.context);
+                         OpenEncoder::Render(enc, facts)
+                     }
+@@ -4989,35 +5025,60 @@ struct RenderPassHints {
+     uninterrupted: bool,
+ }
+ 
++#[derive(Debug, Default, PartialEq, Eq)]
++struct RenderPassScan {
++    hints: RenderPassHints,
++    /// True when a multi-draw pass (`draw_count > 1`) passed all static safety checks; the
++    /// runtime still verifies `!heap_ids.any_linked()`, `!overs_ahead()`, and no attachment
++    /// aliasing inside `RenderEncoder::prepare_read_textures`.
++    multi_uninterrupted: bool,
++    /// Unique non-zero fragment texture IDs bound before the first barrier/store/unsafe op
++    /// (capped at `MAX_HOIST_TEXTURES`).
++    read_textures: Vec<u64>,
++}
++
++/// Cap unique fragment texture IDs collected per pass for pre-pass upload batching / aliasing
++/// checks so pathological passes do not allocate or scan unbounded lists.
++const MAX_HOIST_TEXTURES: usize = 32;
++
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+ /// `ENCODER_END` in a single linear pass, returning:
+-/// - `render_area`: `[x, y, width, height]` covering the union of every draw's explicit scissor
+-///   rect(s), or `None` if any draw uses the default (unset) scissor, if the pass has no draws
+-///   with a non-empty scissor, if any tile dispatch, ICB, deferred resolve/store-action change,
+-///   unexpected non-render op, or malformed/unterminated stream is encountered.
+-/// - `prefer_own_inputs`: whether any draw runs with a pipeline whose `pipeline_uses_own_inputs`
+-///   reports static colour-attachment in-place reads (`[[color(n)]]`).
+-/// - `uninterrupted`: whether the pass ends cleanly at `ENCODER_END` with at most one non-mesh
+-///   draw and no barrier, fence, store/resolve change, visibility mode change, tile dispatch,
+-///   indirect command buffer, or unexpected non-render op (all draw-0 hazards run before the
+-///   rendering begins, so such a pass cannot interrupt after emitting inline `DONT_CARE` stores).
+-fn render_pass_hints(
++/// - `hints.render_area`: `[x, y, width, height]` covering the union of every draw's explicit
++///   scissor rect(s), or `None` when unbounded.
++/// - `hints.prefer_own_inputs`: whether any draw runs with a pipeline whose static
++///   `uses_own_inputs` reports `[[color(n)]]` reads.
++/// - `hints.uninterrupted`: whether the pass ends cleanly at `ENCODER_END` with at most one
++///   non-mesh draw and no barrier/fence/store/resolve/visibility/tile/ICB/mesh/non-render op.
++/// - `multi_uninterrupted`: whether a multi-draw pass is statically safe to confirm via
++///   `RenderEncoder::prepare_read_textures`.
++/// - `read_textures`: unique read-only fragment texture IDs bound before the first hazard op.
++fn render_pass_scan(
+     mut ops: &[u8],
+-    mut pipeline_uses_own_inputs: impl FnMut(u64) -> bool,
+-) -> RenderPassHints {
++    mut pipeline_info: impl FnMut(u64) -> (bool, bool),
++    mut texture_safe: impl FnMut(u64) -> bool,
++    mut buffer_safe: impl FnMut(u64) -> bool,
++) -> RenderPassScan {
+     let mut scissor_valid = true;
+     let mut current_scissor: Option<Option<[u32; 4]>> = None;
+     let mut bounds: Option<[u32; 4]> = None;
+     let mut pipeline_fetches = false;
++    let mut pipeline_safe = false;
+     let mut prefer_own_inputs = false;
+     let mut uninterrupted = true;
++    let mut multi_safe = true;
++    let mut hoist_open = true;
+     let mut draw_count = 0usize;
++    let mut read_textures: Vec<u64> = Vec::new();
+     while !ops.is_empty() {
+         let Some((tag, body, len)) = next_op(ops) else {
+-            return RenderPassHints {
+-                render_area: None,
+-                prefer_own_inputs,
+-                uninterrupted: false,
++            return RenderPassScan {
++                hints: RenderPassHints {
++                    render_area: None,
++                    prefer_own_inputs,
++                    uninterrupted: false,
++                },
++                multi_uninterrupted: false,
++                read_textures: Vec::new(),
+             };
+         };
+         if tag == RGFX_OP_ENCODER_END {
+@@ -5028,10 +5089,14 @@ fn render_pass_hints(
+             } else {
+                 None
+             };
+-            return RenderPassHints {
+-                render_area,
+-                prefer_own_inputs,
+-                uninterrupted: uninterrupted && draw_count <= 1,
++            return RenderPassScan {
++                hints: RenderPassHints {
++                    render_area,
++                    prefer_own_inputs,
++                    uninterrupted: uninterrupted && draw_count <= 1,
++                },
++                multi_uninterrupted: multi_safe && draw_count > 1,
++                read_textures,
+             };
+         }
+         if matches!(
+@@ -5047,23 +5112,69 @@ fn render_pass_hints(
+             continue;
+         }
+         if op_group(tag) != RGFX_OP_GROUP_RENDER {
+-            return RenderPassHints {
+-                render_area: None,
+-                prefer_own_inputs,
+-                uninterrupted: false,
++            return RenderPassScan {
++                hints: RenderPassHints {
++                    render_area: None,
++                    prefer_own_inputs,
++                    uninterrupted: false,
++                },
++                multi_uninterrupted: false,
++                read_textures: Vec::new(),
+             };
+         }
+-        if uninterrupted && render::interrupts_or_changes_pass(tag) {
++        if render::interrupts_or_changes_pass(tag) {
+             uninterrupted = false;
++            multi_safe = false;
++            hoist_open = false;
++        }
++        if hoist_open || multi_safe {
++            let mut buf_safe = true;
++            let ok = render::pass_op_resources(
++                tag,
++                body,
++                &mut |id| {
++                    if hoist_open && !read_textures.contains(&id) {
++                        if read_textures.len() < MAX_HOIST_TEXTURES {
++                            read_textures.push(id);
++                        } else {
++                            multi_safe = false;
++                            hoist_open = false;
++                        }
++                    }
++                    if multi_safe && !texture_safe(id) {
++                        multi_safe = false;
++                    }
++                },
++                &mut |id| {
++                    if buf_safe && !buffer_safe(id) {
++                        buf_safe = false;
++                    }
++                },
++            );
++            if !buf_safe {
++                multi_safe = false;
++            }
++            if !ok {
++                multi_safe = false;
++                hoist_open = false;
++            }
+         }
+         match render::classify_pass_op(tag, body) {
+             render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
+-            render::PassOp::SetPipeline(id) => pipeline_fetches = pipeline_uses_own_inputs(id),
++            render::PassOp::SetPipeline(id) => {
++                let (fetches, safe) = pipeline_info(id);
++                pipeline_fetches = fetches;
++                pipeline_safe = safe;
++            }
+             render::PassOp::Draw => {
+                 draw_count = draw_count.saturating_add(1);
+                 if draw_count > 1 {
+                     uninterrupted = false;
+                 }
++                if !pipeline_safe {
++                    multi_safe = false;
++                    hoist_open = false;
++                }
+                 if pipeline_fetches {
+                     prefer_own_inputs = true;
+                 }
+@@ -5084,6 +5195,8 @@ fn render_pass_hints(
+             }
+             render::PassOp::UnboundedDraw => {
+                 uninterrupted = false;
++                multi_safe = false;
++                hoist_open = false;
+                 if pipeline_fetches {
+                     prefer_own_inputs = true;
+                 }
+@@ -5092,22 +5205,44 @@ fn render_pass_hints(
+             render::PassOp::Unbounded => scissor_valid = false,
+             render::PassOp::Other => {}
+         }
+-        if !scissor_valid && prefer_own_inputs && !uninterrupted {
+-            return RenderPassHints {
+-                render_area: None,
+-                prefer_own_inputs: true,
+-                uninterrupted: false,
++        if !scissor_valid && prefer_own_inputs && !uninterrupted && !multi_safe && !hoist_open {
++            return RenderPassScan {
++                hints: RenderPassHints {
++                    render_area: None,
++                    prefer_own_inputs: true,
++                    uninterrupted: false,
++                },
++                multi_uninterrupted: false,
++                read_textures,
+             };
+         }
+         ops = &ops[len..];
+     }
+-    RenderPassHints {
+-        render_area: None,
+-        prefer_own_inputs,
+-        uninterrupted: false,
++    RenderPassScan {
++        hints: RenderPassHints {
++            render_area: None,
++            prefer_own_inputs,
++            uninterrupted: false,
++        },
++        multi_uninterrupted: false,
++        read_textures: Vec::new(),
+     }
+ }
+ 
++#[cfg(test)]
++fn render_pass_hints(
++    ops: &[u8],
++    mut pipeline_uses_own_inputs: impl FnMut(u64) -> bool,
++) -> RenderPassHints {
++    render_pass_scan(
++        ops,
++        |id| (pipeline_uses_own_inputs(id), false),
++        |_| true,
++        |_| true,
++    )
++    .hints
++}
++
+ #[cfg(test)]
+ fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
+     render_pass_hints(ops, |_| false).render_area
+@@ -17093,5 +17228,63 @@ mod tests {
+                 "tag {tag:#x} must disqualify uninterrupted"
+             );
+         }
++
++        // Multi-draw uninterrupted scan and pre-pass read-texture hoisting.
++        let set_frag_tex = |tex_id: u64| {
++            let mut b = [0u8; 16];
++            b[..8].copy_from_slice(&tex_id.to_le_bytes());
++            op(RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, &b)
++        };
++        let two_safe = [
++            set_pipe(1),
++            set_frag_tex(10),
++            draw(),
++            set_frag_tex(11),
++            set_frag_tex(10),
++            draw(),
++            end.clone(),
++        ]
++        .concat();
++        let scan_ok = render_pass_scan(&two_safe, |id| (false, id == 1), |_| true, |_| true);
++        assert!(!scan_ok.hints.uninterrupted);
++        assert!(scan_ok.multi_uninterrupted);
++        assert_eq!(scan_ok.read_textures, vec![10, 11]);
++
++        let scan_unsafe_pipe =
++            render_pass_scan(&two_safe, |id| (false, id != 1), |_| true, |_| true);
++        assert!(!scan_unsafe_pipe.multi_uninterrupted);
++        assert_eq!(scan_unsafe_pipe.read_textures, vec![10]);
++
++        let scan_unsafe_tex =
++            render_pass_scan(&two_safe, |id| (false, id == 1), |t| t != 11, |_| true);
++        assert!(!scan_unsafe_tex.multi_uninterrupted);
++
++        let two_with_use_res = [
++            set_pipe(1),
++            set_frag_tex(10),
++            draw(),
++            op(
++                reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_RESOURCES,
++                &[0; 16],
++            ),
++            set_frag_tex(11),
++            draw(),
++            end.clone(),
++        ]
++        .concat();
++        let scan_use_res =
++            render_pass_scan(&two_with_use_res, |id| (false, id == 1), |_| true, |_| true);
++        assert!(!scan_use_res.multi_uninterrupted);
++        assert_eq!(scan_use_res.read_textures, vec![10]);
++
++        let set_vbuf = |buf_id: u64| {
++            let mut b = [0u8; 24];
++            b[..8].copy_from_slice(&buf_id.to_le_bytes());
++            op(RGFX_OP_RENDER_SET_VERTEX_BUFFER, &b)
++        };
++        let two_with_buf = [set_pipe(1), set_vbuf(99), draw(), draw(), end].concat();
++        let scan_bad_buf =
++            render_pass_scan(&two_with_buf, |id| (false, id == 1), |_| true, |b| b != 99);
++        assert!(!scan_bad_buf.multi_uninterrupted);
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 3a9a8e3840c218e949a3dee0d8569d7ea0cdf068..a21d62ecafd2f3cd6afed62195751de64000532c 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -443,6 +443,194 @@ pub(super) fn interrupts_or_changes_pass(tag: u16) -> bool {
+     )
+ }
+ 
++/// Inspects a render op's resource bindings for pre-pass `over`-texture upload batching and
++/// multi-draw uninterrupted safety. Returns `false` if the op can bind resources or trigger
++/// hazards not tracked here (`useResource`, `useHeap`, tile/object/mesh bindings, or malformed
++/// binding payloads).
++pub(super) fn pass_op_resources(
++    tag: u16,
++    payload: &[u8],
++    on_texture: &mut impl FnMut(u64),
++    on_buffer: &mut impl FnMut(u64),
++) -> bool {
++    match tag {
++        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
++            let Ok((m, _)) = RgfxOpSetFragmentTexture::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.texture_obj_id != 0 {
++                on_texture(m.texture_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES => {
++            let Ok((m, rest)) = RgfxOpSetFragmentTextures::read_from_prefix(payload) else {
++                return false;
++            };
++            let count = m.range_length as usize;
++            let stride = size_of::<u64>();
++            let Some(len) = count.checked_mul(stride) else {
++                return false;
++            };
++            let Some(bytes) = rest.get(..len) else {
++                return false;
++            };
++            for chunk in bytes.chunks_exact(stride) {
++                if let Ok(id) = u64::read_from_bytes(chunk)
++                    && id != 0
++                {
++                    on_texture(id);
++                }
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
++            let Ok((m, _)) = RgfxOpSetVertexBuffer::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.buffer_obj_id != 0 {
++                on_buffer(m.buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_BUFFER => {
++            let Ok((m, _)) = RgfxOpSetFragmentBuffer::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.buffer_obj_id != 0 {
++                on_buffer(m.buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFERS => {
++            let Ok((m, rest)) = RgfxOpSetVertexBuffers::read_from_prefix(payload) else {
++                return false;
++            };
++            let stride = size_of::<RgfxBufferBinding>();
++            let Some(len) = (m.range_length as usize).checked_mul(stride) else {
++                return false;
++            };
++            let Some(bytes) = rest.get(..len) else {
++                return false;
++            };
++            for chunk in bytes.chunks_exact(stride) {
++                if let Ok(e) = RgfxBufferBinding::read_from_bytes(chunk)
++                    && e.buffer_obj_id != 0
++                {
++                    on_buffer(e.buffer_obj_id);
++                }
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS => {
++            let Ok((m, rest)) = RgfxOpSetFragmentBuffers::read_from_prefix(payload) else {
++                return false;
++            };
++            let stride = size_of::<RgfxBufferBinding>();
++            let Some(len) = (m.range_length as usize).checked_mul(stride) else {
++                return false;
++            };
++            let Some(bytes) = rest.get(..len) else {
++                return false;
++            };
++            for chunk in bytes.chunks_exact(stride) {
++                if let Ok(e) = RgfxBufferBinding::read_from_bytes(chunk)
++                    && e.buffer_obj_id != 0
++                {
++                    on_buffer(e.buffer_obj_id);
++                }
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES => {
++            let Ok((m, rest)) = RgfxOpSetVertexBuffersAttributeStrides::read_from_prefix(payload)
++            else {
++                return false;
++            };
++            let stride = size_of::<RgfxBufferStrideBinding>();
++            let Some(len) = (m.range_length as usize).checked_mul(stride) else {
++                return false;
++            };
++            let Some(bytes) = rest.get(..len) else {
++                return false;
++            };
++            for chunk in bytes.chunks_exact(stride) {
++                if let Ok(e) = RgfxBufferStrideBinding::read_from_bytes(chunk)
++                    && e.buffer_obj_id != 0
++                {
++                    on_buffer(e.buffer_obj_id);
++                }
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => {
++            let Ok((m, _)) = RgfxOpDrawIndexedPrimitives::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.index_buffer_obj_id != 0 {
++                on_buffer(m.index_buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES => {
++            let Ok((m, _)) = RgfxOpDrawIndexedPrimitivesInstances::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.index_buffer_obj_id != 0 {
++                on_buffer(m.index_buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE => {
++            let Ok((m, _)) = RgfxOpDrawIndexedPrimitivesBase::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.index_buffer_obj_id != 0 {
++                on_buffer(m.index_buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT => {
++            let Ok((m, _)) = RgfxOpDrawPrimitivesIndirect::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.indirect_buffer_obj_id != 0 {
++                on_buffer(m.indirect_buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT => {
++            let Ok((m, _)) = RgfxOpDrawIndexedPrimitivesIndirect::read_from_prefix(payload) else {
++                return false;
++            };
++            if m.index_buffer_obj_id != 0 {
++                on_buffer(m.index_buffer_obj_id);
++            }
++            if m.indirect_buffer_obj_id != 0 {
++                on_buffer(m.indirect_buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_TEXTURES
++        | RGFX_OP_RENDER_SET_TILE_BUFFERS
++        | RGFX_OP_RENDER_SET_TILE_TEXTURES
++        | RGFX_OP_RENDER_SET_OBJECT_BUFFERS
++        | RGFX_OP_RENDER_SET_OBJECT_TEXTURES
++        | RGFX_OP_RENDER_SET_MESH_BUFFERS
++        | RGFX_OP_RENDER_SET_MESH_TEXTURES
++        | RGFX_OP_RENDER_USE_HEAPS
++        | RGFX_OP_RENDER_USE_HEAPS_STAGES
++        | RGFX_OP_RENDER_USE_RESOURCES
++        | RGFX_OP_RENDER_USE_RESOURCES_STAGES
++        | RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER
++        | RGFX_OP_RENDER_DRAW_PATCHES
++        | RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT
++        | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES
++        | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT => false,
++        _ => true,
++    }
++}
++
+ /// The objects render op `tag` names, read from its body `payload` with the types [`decode_op`]
+ /// reads it with, for a walk to find them in its view of the table before it reaches them
+ /// (`cmdbuf`'s `find_named`), as `compute::names` reads a compute op's: each id but nil goes to
