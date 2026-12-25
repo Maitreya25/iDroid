@@ -59,5 +59,4 @@ bundle-answer-the-texture-mipmap-generation-query.patch
 Enable-RGB10_420_2P-543-over-two-plane-x420-xf20-sur.patch
 bundle-use-BT.601-for-unknown-video-matrix-names.patch
 cmdbuf-pre-scan-uninterrupted-single-draw-render-pas.patch
-copied-raise-MAX_RUNS-for-announced-host-writes-to-6.patch
-cmdbuf-batch-over-buffer-read-uploads-and-scan-multi.patch
+cmdbuf-scan-safe-multi-draw-uninterrupted-passes-wit.patch

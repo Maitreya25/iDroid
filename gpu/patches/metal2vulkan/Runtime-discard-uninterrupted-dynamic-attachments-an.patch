@@ -1,12 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 08:18:07 +0000
-Subject: [PATCH] Runtime: discard uninterrupted dynamic attachments and batch
- read-only over uploads
+Subject: [PATCH] Runtime: discard uninterrupted dynamic attachments and add
+ hazard helpers
 
 Extend inline dynamic rendering discard to omit final stores for all DontCare and MultisampleResolve attachments (including Private/Shared storage and Load action) via a separate Pass::uninterrupted_discard mask so deferred secondary command buffers and area_for_stores keep the Memoryless-only contract.
 
-Add RenderPipelineState::uninterrupted_safe(), Texture::{is_copied_over,is_heap_placed}(), Buffer::{is_managed,is_heap_placed}(), and RenderCommandEncoder::prepare_read_textures() so callers can batch buffer-to-image uploads for read-only over-buffer textures before vkCmdBeginRendering (preventing mid-pass TBDR splits) and confirm uninterrupted_hint on multi-draw passes when no heaps are linked, no over images are ahead of their buffers, and no texture aliases an attachment or resolve target.
+Add RenderPipelineState::uninterrupted_safe(), Texture::{is_copied_over,is_heap_placed,hazard_id}(), and Buffer::{is_managed,is_heap_placed}() so callers can verify multi-draw uninterrupted passes without interrupting a TBDR render pass. Enforce the linked-heap, overs_ahead, and attachment/resolve copied_shared checks directly in RenderCommandEncoder::rendering() before emitting inline discard, without duplicating overs_before_pass or eagerly uploading unused read textures.
 
 Bump RUNTIME_VERSION to 2663 and update api_signatures.tsv.
 
@@ -16,11 +16,12 @@ Signed-off-by: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/buffer.rs     | 10 +++
  crates/metal2vulkan-runtime/src/pass.rs       | 74 ++++++++++++++++++-
  crates/metal2vulkan-runtime/src/render.rs     | 15 ++++
- .../src/render_encoder.rs                     | 72 +++++++++++++++++-
- crates/metal2vulkan-runtime/src/texture.rs    | 11 +++
+ .../src/render_encoder.rs                     | 18 ++++-
+ .../src/tests/memoryless.rs                   |  6 ++
+ crates/metal2vulkan-runtime/src/texture.rs    | 17 +++++
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  crates/metal2vulkan/tests/api_signatures.tsv  |  6 ++
- 7 files changed, 185 insertions(+), 5 deletions(-)
+ 8 files changed, 143 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
 index 5e687f4c3c12ca8fd870a84624e7a39b0d0af498..c0a24251b7f016383cf850a38021e9624f726475 100644
@@ -185,80 +186,10 @@ index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..dfab675c0e9626159c7cc41462bd4dd9
      /// rule (the threads of the descriptor's required size, else its maximum, else the object
      /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7734d34766f2cc7b9b912be9ede91ece9cd4a84b..8ab2e4a91c478f0f4e71d5cc37b30564f5a528d6 100644
+index 7734d34766f2cc7b9b912be9ede91ece9cd4a84b..dd11691bde84a8e32cf022629946db31e3f1ca9d 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -4015,6 +4015,69 @@ impl RenderCommandEncoder {
-         Ok(())
-     }
- 
-+    /// No Metal counterpart: batches buffer-to-image copies (`crate::over`) for read-only
-+    /// textures before the pass's rendering begins so subsequent draws do not interrupt a TBDR
-+    /// render pass mid-frame to upload them. When `confirm_uninterrupted` is true, enables
-+    /// `uninterrupted_hint` on this pass if no heap placements are linked, no `over` images are
-+    /// ahead of their backing buffers, and no attachment or resolve target is itself a
-+    /// copied-over texture.
-+    pub fn prepare_read_textures(
-+        &mut self,
-+        textures: &[&Texture],
-+        confirm_uninterrupted: bool,
-+    ) -> Result<(), Error> {
-+        if self.begun {
-+            return Ok(());
-+        }
-+        let mut batch: Vec<&Arc<TextureInner>> = Vec::new();
-+        let mut aliases_attachment = false;
-+        if !textures.is_empty() || confirm_uninterrupted {
-+            let core = Arc::clone(&self.core);
-+            for &texture in textures {
-+                if !texture.is_of(&core) || texture.memoryless() {
-+                    continue;
-+                }
-+                let inner = TextureObject::object(texture);
-+                let hazard = inner.hazard_id();
-+                let is_attached = self.pass.targets().any(|t| t.texture.hazard_id() == hazard)
-+                    || (self.pass.resolving
-+                        && self.pass.resolves().any(|r| r.texture.hazard_id() == hazard));
-+                if is_attached {
-+                    aliases_attachment = true;
-+                    continue;
-+                }
-+                if texture.copied_shared() {
-+                    batch.push(inner);
-+                }
-+            }
-+            if !batch.is_empty() {
-+                let building = self.building();
-+                building.overs_before_pass(
-+                    batch
-+                        .into_iter()
-+                        .map(|t| (Reached::Texture(t), Access::Read)),
-+                    |_| false,
-+                )?;
-+            }
-+        }
-+        if confirm_uninterrupted
-+            && !aliases_attachment
-+            && !self.core.heap_ids.any_linked()
-+            && !self.pass.targets().any(|t| t.texture.copied_shared())
-+            && (!self.pass.resolving
-+                || !self.pass.resolves().any(|r| r.texture.copied_shared()))
-+        {
-+            let building = self
-+                .building
-+                .as_ref()
-+                .expect("an encoder holds its command buffer's recording until it ends");
-+            if !building.overs_ahead() {
-+                self.pass.uninterrupted_hint = true;
-+            }
-+        }
-+        Ok(())
-+    }
-+
-     /// `useResource:usage:stages:` (`useResources:count:usage:stages:` is a loop of it, as are the
-     /// deprecated forms without stages): the command buffer keeps the buffer or the texture until
-     /// it retires. It records nothing, and the stages are not read: every resource is resident to
-@@ -6883,7 +6946,7 @@ impl RenderCommandEncoder {
+@@ -6883,11 +6883,20 @@ impl RenderCommandEncoder {
              self.deferred = Some(Deferred::MayDiscard);
          } else if !self.core.secondary_in_dynamic_rendering
              && self.discard_allowed
@@ -267,7 +198,20 @@ index 7734d34766f2cc7b9b912be9ede91ece9cd4a84b..8ab2e4a91c478f0f4e71d5cc37b30564
              && self.pass.objects.is_none()
              && self.pass.uninterrupted_hint
              && self.pass.samples == vk::SampleCountFlags::TYPE_1
-@@ -6924,7 +6987,12 @@ impl RenderCommandEncoder {
+             && (self.core.tile_reads(self.pass.samples.as_raw()) || self.core.raster_order)
++            && !self.core.heap_ids.any_linked()
++            && !self
++                .building
++                .as_ref()
++                .expect("an encoder holds its command buffer's recording until it ends")
++                .overs_ahead()
++            && !self.pass.targets().any(|t| t.texture.copied_shared())
++            && (!self.pass.resolving
++                || !self.pass.resolves().any(|r| r.texture.copied_shared()))
+         {
+             // SAFETY: as `begin`, and `uninterrupted_hint` guarantees no late store override or
+             // interruption after this rendering begins.
+@@ -6924,7 +6933,12 @@ impl RenderCommandEncoder {
          }
          self.ensure_pass_objects()?;
          self.begun = true;
@@ -281,11 +225,28 @@ index 7734d34766f2cc7b9b912be9ede91ece9cd4a84b..8ab2e4a91c478f0f4e71d5cc37b30564
              // SAFETY: the primary is outside any rendering and ends immediately after this.
              let mask = unsafe {
                  self.pass
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 69bc63e3ed09d1087c8dc5da139c4c6a755e1de8..e0426dff57eba96112fa57985d6146b93d7e6295 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -169,6 +169,12 @@ mod on_device {
+                 clipped.color_attachments[1].store_action = StoreAction::Store;
+                 let store = check(&clipped);
+                 assert!(store.area_for_stores(store.discard) == full);
++                assert!(store.uninterrupted_discard.is_empty());
++                let mut non_memless = clipped.clone();
++                non_memless.color_attachments[0].store_action = StoreAction::DontCare;
++                let p_priv = check(&non_memless);
++                assert!(p_priv.discard.is_empty());
++                assert!(p_priv.uninterrupted_discard.color(0));
+             }
+             let mut buffers = Buffers::new(&device);
+             let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index dba8e24023e23f088908831f54c8c1bd4069dd9c..8c40785a2d178fbcf60ffd48f4f9772a69adf4cf 100644
+index dba8e24023e23f088908831f54c8c1bd4069dd9c..c614bf63929b2d938faf8f883be429ae1742f2ef 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -8903,6 +8903,17 @@ impl Texture {
+@@ -8903,6 +8903,23 @@ impl Texture {
          TextureObject::descriptor(self)
      }
  
@@ -298,6 +259,12 @@ index dba8e24023e23f088908831f54c8c1bd4069dd9c..8c40785a2d178fbcf60ffd48f4f9772a
 +    /// No Metal counterpart: whether this texture is placed inside a heap.
 +    pub fn is_heap_placed(&self) -> bool {
 +        self.inner.placement().is_some()
++    }
++
++    /// No Metal counterpart: the runtime hazard identifier shared by views of the same image (and
++    /// in-place textures over the same buffer).
++    pub fn hazard_id(&self) -> u32 {
++        self.inner.hazard_id()
 +    }
 +
      /// Whether its pixel format, a view's own, has a unorm, snorm or sRGB channel, as decided at
@@ -317,7 +284,7 @@ index 95e589d2ceb6376868b340d848ea1ede6e849fa8..198ee393f2faedb231b40f9f58544284
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d..9043c5fced2917e28cbddfeb36149e87a13868c7 100644
+index a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d..2e4d2699708bf0503a016bec1640dc3de294a165 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
 @@ -6295,6 +6295,8 @@ method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
@@ -329,15 +296,7 @@ index a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d..9043c5fced2917e28cbddfeb36149e87
  method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
  method	metal2vulkan-runtime::Buffer::new_surface_xr10	pub fn new_surface_xr10(&self, descriptor: &TextureDescriptor, index: Option<u32>, planes: [(u64, u64); 2]) -> Result<Texture, Error>
  method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
-@@ -6530,6 +6532,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::end_encoding	pub fn end_encod
- method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer	pub fn execute_commands_in_buffer(&mut self, buffer: &IndirectCommandBuffer, range: std::ops::Range<u32>) -> Result<(), Error>
- method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer_with_range	pub fn execute_commands_in_buffer_with_range(&mut self, buffer: &IndirectCommandBuffer, range_buffer: &Buffer, offset: u64) -> Result<(), Error>
- method	metal2vulkan-runtime::RenderCommandEncoder::memory_barrier	pub fn memory_barrier(&mut self) -> Result<(), Error>
-+method	metal2vulkan-runtime::RenderCommandEncoder::prepare_read_textures	pub fn prepare_read_textures(&mut self, textures: &[&Texture], confirm_uninterrupted: bool) -> Result<(), Error>
- method	metal2vulkan-runtime::RenderCommandEncoder::set_alpha_test_reference_value	pub fn set_alpha_test_reference_value(&mut self, value: f32)
- method	metal2vulkan-runtime::RenderCommandEncoder::set_blend_color	pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32)
- method	metal2vulkan-runtime::RenderCommandEncoder::set_color_store_action	pub fn set_color_store_action(&mut self, action: StoreAction, index: usize) -> Result<(), Error>
-@@ -6607,6 +6610,7 @@ method	metal2vulkan-runtime::RenderPipelineState::set_tag	pub fn set_tag(&self,
+@@ -6607,6 +6609,7 @@ method	metal2vulkan-runtime::RenderPipelineState::set_tag	pub fn set_tag(&self,
  method	metal2vulkan-runtime::RenderPipelineState::support_indirect_command_buffers	pub fn support_indirect_command_buffers(&self) -> bool
  method	metal2vulkan-runtime::RenderPipelineState::tag	pub fn tag(&self) -> u64
  method	metal2vulkan-runtime::RenderPipelineState::texture_accesses	pub fn texture_accesses(&self, stage: Stage) -> Vec<(u32, BindingAccess)>
@@ -345,10 +304,11 @@ index a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d..9043c5fced2917e28cbddfeb36149e87
  method	metal2vulkan-runtime::RenderPipelineState::used_buffer_masks	pub fn used_buffer_masks(&self) -> (u32, u32)
  method	metal2vulkan-runtime::RenderPipelineState::uses_own_inputs	pub fn uses_own_inputs(&self) -> bool
  method	metal2vulkan-runtime::RenderPipelineState::writable_buffer_masks	pub fn writable_buffer_masks(&self) -> (u32, u32)
-@@ -6635,6 +6639,8 @@ method	metal2vulkan-runtime::Texture::did_modify_data	pub fn did_modify_data(&se
+@@ -6635,6 +6638,9 @@ method	metal2vulkan-runtime::Texture::did_modify_data	pub fn did_modify_data(&se
  method	metal2vulkan-runtime::Texture::drawable_acquired	pub unsafe fn drawable_acquired(&self) -> Result<(), Error>
  method	metal2vulkan-runtime::Texture::get_bytes	pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u64, bytes_per_image: u64, region: Region, level: u32, slice: u32) -> Result<(), Error>
  method	metal2vulkan-runtime::Texture::gpu_resource_id	pub fn gpu_resource_id(&self) -> ResourceId
++method	metal2vulkan-runtime::Texture::hazard_id	pub fn hazard_id(&self) -> u32
 +method	metal2vulkan-runtime::Texture::is_copied_over	pub fn is_copied_over(&self) -> bool
 +method	metal2vulkan-runtime::Texture::is_heap_placed	pub fn is_heap_placed(&self) -> bool
  method	metal2vulkan-runtime::Texture::new_texture_view	pub fn new_texture_view(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, index: Option<u32>) -> Result<Texture, Error>

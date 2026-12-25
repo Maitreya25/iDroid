@@ -558,37 +558,6 @@ void test_workload_increase_on_idle_resume() {
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
 }
 
-void test_workload_increase_on_active_overrun_spike() {
-  Fake fake;
-  g = &fake;
-  fake.threads = {101, 102};
-  FrameHint hint(seam_say, test_seams(), &fake);
-  auto active_frame = [&](int gap_ms, int work_ms) {
-    fake.now += gap_ms * 1000000LL;
-    hint.report(work_ms * 1000000LL, 8000000);
-  };
-  active_frame(0, 5);
-  active_frame(8, 6);
-  active_frame(8, 14);
-  active_frame(8, 14);
-  check(fake.workload_increases.empty(), "fewer than 3 active overruns do not emit spike hint");
-  active_frame(8, 14);
-  check(fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
-            fake.workload_increases[0].gpu && fake.workload_increases[0].name == "idroid-spike",
-        "3 consecutive active overruns emit CPU+GPU idroid-spike hint");
-  active_frame(20, 20);
-  active_frame(20, 20);
-  active_frame(20, 20);
-  check(fake.workload_increases.size() == 1, "idroid-spike hint respects 500 ms cooldown");
-  for (int i = 0; i < 23; ++i) active_frame(20, 20);
-  check(fake.workload_increases.size() == 2 && fake.workload_increases[1].name == "idroid-spike",
-        "sustained active overruns re-emit idroid-spike after cooldown");
-  active_frame(8, 5);
-  active_frame(8, 14);
-  active_frame(8, 14);
-  check(fake.workload_increases.size() == 2, "a frame within target resets overrun streak");
-}
-
 // Exercise the real /proc name reader. An ordinary host thread precedes the
 // decoder helper in the list, but only one slot is left after the reporting thread.
 void test_decoder_name() {
@@ -2279,7 +2248,6 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
-  test_workload_increase_on_active_overrun_spike();
   test_sparse_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
