@@ -97,3 +97,6 @@ Runtime-resolve-drawless-Load-MultisampleResolve-pas.patch
 Runtime-snapshot-sampled-depth-attachments-without-f.patch
 Enable-RGB10_420_2P-sampling-in-plane_formats.patch
 Runtime-respect-the-sampled-slice-of-a-render-target.patch
+Runtime-allow-inline-dynamic-rendering-discard-for-u.patch
+Runtime-use-INPUT_ATTACHMENT-transient-backing-when-.patch
+Runtime-discard-uninterrupted-dynamic-attachments-an.patch

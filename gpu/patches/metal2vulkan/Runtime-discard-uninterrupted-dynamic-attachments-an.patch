@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:18:07 +0000
+Subject: [PATCH] Runtime: discard uninterrupted dynamic attachments and add
+ hazard helpers
+
+Extend inline dynamic rendering discard to omit final stores for all DontCare and MultisampleResolve attachments (including Private/Shared storage and Load action) via a separate Pass::uninterrupted_discard mask so deferred secondary command buffers and area_for_stores keep the Memoryless-only contract.
+
+Add RenderPipelineState::uninterrupted_safe(), Texture::{is_copied_over,is_heap_placed,hazard_id}(), and Buffer::{is_managed,is_heap_placed}() so callers can verify multi-draw uninterrupted passes without interrupting a TBDR render pass. Enforce the linked-heap, overs_ahead, and attachment/resolve copied_shared checks directly in RenderCommandEncoder::rendering() before emitting inline discard, without duplicating overs_before_pass or eagerly uploading unused read textures.
+
+Bump RUNTIME_VERSION to 2663 and update api_signatures.tsv.
+
+Upstream-Status: Pending
+Signed-off-by: Maitreya Patni <49345650+Maitreya25@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/buffer.rs     | 10 +++
+ crates/metal2vulkan-runtime/src/pass.rs       | 74 ++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/render.rs     | 15 ++++
+ .../src/render_encoder.rs                     | 18 ++++-
+ .../src/tests/memoryless.rs                   |  6 ++
+ crates/metal2vulkan-runtime/src/texture.rs    | 17 +++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  6 ++
+ 8 files changed, 143 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 5e687f4c3c12ca8fd870a84624e7a39b0d0af498..c0a24251b7f016383cf850a38021e9624f726475 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -562,6 +562,16 @@ impl Buffer {
+         BufferObject::gpu_address(self)
+     }
+ 
++    /// No Metal counterpart: whether this buffer holds a Managed device copy.
++    pub fn is_managed(&self) -> bool {
++        self.inner.managed_overs().is_some()
++    }
++
++    /// No Metal counterpart: whether this buffer is placed inside a heap.
++    pub fn is_heap_placed(&self) -> bool {
++        self.inner.placement().is_some()
++    }
++
+     /// `didModifyRange:`: the consumer changed `length` bytes from `start` of the buffer's bytes.
+     /// Of a Managed buffer with a device copy, the range is named, merged with the buffer's others
+     /// where they overlap or touch, and the first commit, on any queue, of a command buffer whose
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 277ae0d6a65751c1cbc1e43304476a594b7bac42..ba16bb4856b54e5c5679363d2e4b6936c30e6681 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1151,6 +1151,71 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+     }
+ }
+ 
++/// Discard mask for a proven-uninterrupted dynamic rendering pass: omits final stores for any
++/// `DontCare` or `MultisampleResolve` colour, depth, or stencil attachment regardless of storage
++/// mode (`Memoryless`, `Private`, `Shared`) or load action. Kept separate from [`discardable`] so
++/// deferred secondary command buffers and `area_for_stores` retain the `Memoryless`-only contract.
++pub(crate) fn discardable_uninterrupted(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
++    if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
++        return DiscardMask::EMPTY;
++    }
++    let mut mask = DiscardMask::EMPTY;
++    let check_attachment = |t: &Target,
++                            store_action: StoreAction,
++                            resolve_texture: Option<&Texture>|
++     -> Option<bool> {
++        if t.stand_in.is_some() || t.ycbcr.is_some() {
++            return None;
++        }
++        match store_action {
++            StoreAction::Store => {
++                if t.resolve.is_some() || resolve_texture.is_some() {
++                    return None;
++                }
++                Some(false)
++            }
++            StoreAction::DontCare => {
++                if t.resolve.is_some() || resolve_texture.is_some() {
++                    return None;
++                }
++                Some(true)
++            }
++            StoreAction::MultisampleResolve => {
++                let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
++                    return None;
++                };
++                Some(true)
++            }
++            _ => None,
++        }
++    };
++    for (i, target) in pass.colors.iter().enumerate() {
++        let Some(t) = target else { continue };
++        let a = &desc.color_attachments[i];
++        let Some(discard) = check_attachment(t, a.store_action, a.resolve_texture.as_ref()) else {
++            return DiscardMask::EMPTY;
++        };
++        if discard {
++            mask.colors |= 1 << i;
++        }
++    }
++    if let Some(t) = &pass.depth {
++        let a = &desc.depth_attachment;
++        let Some(discard) = check_attachment(t, a.store_action, a.resolve_texture.as_ref()) else {
++            return DiscardMask::EMPTY;
++        };
++        mask.depth = discard;
++    }
++    if let Some(t) = &pass.stencil {
++        let a = &desc.stencil_attachment;
++        let Some(discard) = check_attachment(t, a.store_action, a.resolve_texture.as_ref()) else {
++            return DiscardMask::EMPTY;
++        };
++        mask.stencil = discard;
++    }
++    mask
++}
++
+ /// A pass descriptor checked against its textures: its attachments, by index for the colors,
+ /// and its two areas.
+ pub(crate) struct Pass {
+@@ -1208,6 +1273,9 @@ pub(crate) struct Pass {
+     pub(crate) objects: Option<crate::render_pass::Begun>,
+     /// Discardable `Memoryless` attachments whose final store may be omitted when uninterrupted.
+     pub(crate) discard: DiscardMask,
++    /// All `DontCare` and `MultisampleResolve` attachments (any storage mode / load action) whose
++    /// final store may be omitted on a proven-uninterrupted dynamic rendering pass.
++    pub(crate) uninterrupted_discard: DiscardMask,
+     /// Caller verified this pass will not trigger a late store override or post-draw interruption.
+     pub(crate) uninterrupted_hint: bool,
+ }
+@@ -1376,10 +1444,10 @@ impl Pass {
+                 command,
+                 false,
+                 vk::RenderingFlags::empty(),
+-                self.discard,
++                self.uninterrupted_discard,
+             )
+         };
+-        self.discard
++        self.uninterrupted_discard
+     }
+ 
+     /// Begins the pass's first rendering in `command` to execute a deferred secondary command
+@@ -1971,6 +2039,7 @@ impl Pass {
+             positions: None,
+             objects: None,
+             discard: DiscardMask::EMPTY,
++            uninterrupted_discard: DiscardMask::EMPTY,
+             uninterrupted_hint: d.uninterrupted_hint,
+         };
+         let colors = pass.colors.iter().flatten();
+@@ -2053,6 +2122,7 @@ impl Pass {
+             },
+         };
+         pass.discard = discardable(&pass, d);
++        pass.uninterrupted_discard = discardable_uninterrupted(&pass, d);
+         if let Some([hx, hy, hw, hh]) = d.render_area_hint {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..dfab675c0e9626159c7cc41462bd4dd9ce65fbe3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4453,6 +4453,21 @@ impl RenderPipelineState {
+             || draws.in_place_colors != 0
+     }
+ 
++    /// No Metal counterpart: whether draws with this pipeline cannot trigger a mid-pass
++    /// interruption for unbound memory, memory writes, vertex-stage hazards, tessellation,
++    /// subpass input upgrades, or two-plane attachment fetches.
++    pub fn uninterrupted_safe(&self) -> bool {
++        let draws = &self.inner.compiled.draws;
++        !draws.reads_unbound
++            && !draws.writes_unbound
++            && !draws.writes_memory
++            && !draws.vertex_writes
++            && !draws.vertex_textures
++            && !draws.patches
++            && !draws.inputs
++            && draws.planes_fetched.is_empty()
++    }
++
+     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
+     /// rule (the threads of the descriptor's required size, else its maximum, else the object
+     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7734d34766f2cc7b9b912be9ede91ece9cd4a84b..dd11691bde84a8e32cf022629946db31e3f1ca9d 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6883,11 +6883,20 @@ impl RenderCommandEncoder {
+             self.deferred = Some(Deferred::MayDiscard);
+         } else if !self.core.secondary_in_dynamic_rendering
+             && self.discard_allowed
+-            && !self.pass.discard.is_empty()
++            && !self.pass.uninterrupted_discard.is_empty()
+             && self.pass.objects.is_none()
+             && self.pass.uninterrupted_hint
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+             && (self.core.tile_reads(self.pass.samples.as_raw()) || self.core.raster_order)
++            && !self.core.heap_ids.any_linked()
++            && !self
++                .building
++                .as_ref()
++                .expect("an encoder holds its command buffer's recording until it ends")
++                .overs_ahead()
++            && !self.pass.targets().any(|t| t.texture.copied_shared())
++            && (!self.pass.resolving
++                || !self.pass.resolves().any(|r| r.texture.copied_shared()))
+         {
+             // SAFETY: as `begin`, and `uninterrupted_hint` guarantees no late store override or
+             // interruption after this rendering begins.
+@@ -6924,7 +6933,12 @@ impl RenderCommandEncoder {
+         }
+         self.ensure_pass_objects()?;
+         self.begun = true;
+-        if self.discard_allowed && !self.pass.discard.is_empty() {
++        let can_discard = if self.pass.objects.is_none() {
++            !self.pass.uninterrupted_discard.is_empty()
++        } else {
++            !self.pass.discard.is_empty()
++        };
++        if self.discard_allowed && can_discard {
+             // SAFETY: the primary is outside any rendering and ends immediately after this.
+             let mask = unsafe {
+                 self.pass
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 69bc63e3ed09d1087c8dc5da139c4c6a755e1de8..e0426dff57eba96112fa57985d6146b93d7e6295 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -169,6 +169,12 @@ mod on_device {
+                 clipped.color_attachments[1].store_action = StoreAction::Store;
+                 let store = check(&clipped);
+                 assert!(store.area_for_stores(store.discard) == full);
++                assert!(store.uninterrupted_discard.is_empty());
++                let mut non_memless = clipped.clone();
++                non_memless.color_attachments[0].store_action = StoreAction::DontCare;
++                let p_priv = check(&non_memless);
++                assert!(p_priv.discard.is_empty());
++                assert!(p_priv.uninterrupted_discard.color(0));
+             }
+             let mut buffers = Buffers::new(&device);
+             let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index dba8e24023e23f088908831f54c8c1bd4069dd9c..c614bf63929b2d938faf8f883be429ae1742f2ef 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8903,6 +8903,23 @@ impl Texture {
+         TextureObject::descriptor(self)
+     }
+ 
++    /// No Metal counterpart: whether this texture lives in a separate image over a buffer of no
++    /// device copy, whose bytes are copied in/out on demand (`crate::over`).
++    pub fn is_copied_over(&self) -> bool {
++        self.inner.copied_shared()
++    }
++
++    /// No Metal counterpart: whether this texture is placed inside a heap.
++    pub fn is_heap_placed(&self) -> bool {
++        self.inner.placement().is_some()
++    }
++
++    /// No Metal counterpart: the runtime hazard identifier shared by views of the same image (and
++    /// in-place textures over the same buffer).
++    pub fn hazard_id(&self) -> u32 {
++        self.inner.hazard_id()
++    }
++
+     /// Whether its pixel format, a view's own, has a unorm, snorm or sRGB channel, as decided at
+     /// its making (`TextureInner::normalized_color`).
+     pub(crate) fn normalized_color(&self) -> bool {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 95e589d2ceb6376868b340d848ea1ede6e849fa8..198ee393f2faedb231b40f9f58544284023f9b7d 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2662;
++pub const RUNTIME_VERSION: u32 = 2663;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index a0c87d84c22bbc85d885061bd0c1cc02fbc8e15d..2e4d2699708bf0503a016bec1640dc3de294a165 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6295,6 +6295,8 @@ method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
+ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<NonNull<u8>>
+ method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
++method	metal2vulkan-runtime::Buffer::is_heap_placed	pub fn is_heap_placed(&self) -> bool
++method	metal2vulkan-runtime::Buffer::is_managed	pub fn is_managed(&self) -> bool
+ method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
+ method	metal2vulkan-runtime::Buffer::new_surface_xr10	pub fn new_surface_xr10(&self, descriptor: &TextureDescriptor, index: Option<u32>, planes: [(u64, u64); 2]) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+@@ -6607,6 +6609,7 @@ method	metal2vulkan-runtime::RenderPipelineState::set_tag	pub fn set_tag(&self,
+ method	metal2vulkan-runtime::RenderPipelineState::support_indirect_command_buffers	pub fn support_indirect_command_buffers(&self) -> bool
+ method	metal2vulkan-runtime::RenderPipelineState::tag	pub fn tag(&self) -> u64
+ method	metal2vulkan-runtime::RenderPipelineState::texture_accesses	pub fn texture_accesses(&self, stage: Stage) -> Vec<(u32, BindingAccess)>
++method	metal2vulkan-runtime::RenderPipelineState::uninterrupted_safe	pub fn uninterrupted_safe(&self) -> bool
+ method	metal2vulkan-runtime::RenderPipelineState::used_buffer_masks	pub fn used_buffer_masks(&self) -> (u32, u32)
+ method	metal2vulkan-runtime::RenderPipelineState::uses_own_inputs	pub fn uses_own_inputs(&self) -> bool
+ method	metal2vulkan-runtime::RenderPipelineState::writable_buffer_masks	pub fn writable_buffer_masks(&self) -> (u32, u32)
+@@ -6635,6 +6638,9 @@ method	metal2vulkan-runtime::Texture::did_modify_data	pub fn did_modify_data(&se
+ method	metal2vulkan-runtime::Texture::drawable_acquired	pub unsafe fn drawable_acquired(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Texture::get_bytes	pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u64, bytes_per_image: u64, region: Region, level: u32, slice: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::Texture::gpu_resource_id	pub fn gpu_resource_id(&self) -> ResourceId
++method	metal2vulkan-runtime::Texture::hazard_id	pub fn hazard_id(&self) -> u32
++method	metal2vulkan-runtime::Texture::is_copied_over	pub fn is_copied_over(&self) -> bool
++method	metal2vulkan-runtime::Texture::is_heap_placed	pub fn is_heap_placed(&self) -> bool
+ method	metal2vulkan-runtime::Texture::new_texture_view	pub fn new_texture_view(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, index: Option<u32>) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Texture::new_texture_view_with_swizzle	pub fn new_texture_view_with_swizzle(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, swizzle: TextureSwizzleChannels, index: Option<u32>) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Texture::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>

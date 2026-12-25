@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity <noreply@github.com>
+Date: Wed, 23 Dec 2026 06:44:12 +0000
+Subject: [PATCH] cmdbuf: pre-scan uninterrupted single-draw render passes
+
+Extend render_pass_hints() to also track whether a pass terminates cleanly at
+RGFX_OP_ENCODER_END with at most one non-mesh draw and no barrier, fence,
+store/resolve action change, visibility mode change, tile dispatch, indirect
+command buffer, or unexpected non-render op, forwarding the result via a
+defaulted RenderPassDescriptor::set_uninterrupted_hint(true).
+
+Because all draw-0 vertex waits, alias moves, feedback moves, shadow copies,
+over copies, and managed writebacks execute before rendering() begins, a
+single-draw pass cannot interrupt after emitting inline DONT_CARE stores on
+drivers that disable secondary command buffers in dynamic rendering (PowerVR
+26.1@6967606).
+
+Upstream-Status: Pending
+Signed-off-by: Antigravity <noreply@github.com>
+---
+ .../src/core/platform/descriptor.rs           |  5 ++
+ .../src/rt_platform/descriptor.rs             |  8 ++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 75 ++++++++++++++++++-
+ .../reims-vgpu/src/graphics/decode/render.rs  | 29 +++++++
+ 4 files changed, 116 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index 3a6ebd5835413e315c353feb5746bcd13477fd73..0519c01dea5fd4d272921898526e32a01c6cd907 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -89,4 +89,9 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     /// (`[[color(n)]]`), so a Vulkan backend that defers two-subpass own-inputs setup can open
+     /// directly in its own-inputs form without a mid-pass upgrade.
+     fn set_prefer_own_inputs(&self, _prefer: bool) {}
++    /// Vulkan hint: the pre-scan verified this pass will not trigger a late store-action change,
++    /// barrier, resolve change, tile dispatch, indirect command buffer, or post-draw interruption,
++    /// so a Vulkan backend that cannot use secondary command buffers in dynamic rendering may
++    /// discard eligible `Memoryless` attachments and keep `render_area_hint` inline.
++    fn set_uninterrupted_hint(&self, _uninterrupted: bool) {}
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..47ec8320fd284ad7d6955b166ddec3f5f35cc738 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -414,6 +414,8 @@ struct Pass {
+     render_area_hint: Option<[u32; 4]>,
+     /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
+     prefer_own_inputs: bool,
++    /// Optional Vulkan hint that this pass cannot be interrupted or change stores after its first draw.
++    uninterrupted_hint: bool,
+ }
+ 
+ impl Default for Pass {
+@@ -442,6 +444,7 @@ impl Default for Pass {
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
+             prefer_own_inputs: false,
++            uninterrupted_hint: false,
+         }
+     }
+ }
+@@ -534,6 +537,7 @@ impl PassFields {
+         };
+         out.render_area_hint = pass.render_area_hint;
+         out.prefer_own_inputs = pass.prefer_own_inputs;
++        out.uninterrupted_hint = pass.uninterrupted_hint;
+         Ok(out)
+     }
+ 
+@@ -797,6 +801,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+     fn set_prefer_own_inputs(&self, prefer: bool) {
+         self.lock().prefer_own_inputs = prefer;
+     }
++
++    fn set_uninterrupted_hint(&self, uninterrupted: bool) {
++        self.lock().uninterrupted_hint = uninterrupted;
++    }
+ }
+ 
+ /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..bcde9eed5e79e9b26485579ff78df2dd31fd3623 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4569,6 +4569,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 if hints.prefer_own_inputs {
+                     pass.set_prefer_own_inputs(true);
+                 }
++                if hints.uninterrupted {
++                    pass.set_uninterrupted_hint(true);
++                }
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
+@@ -4983,6 +4986,7 @@ fn unknown_op(tag: u16) -> Raise {
+ struct RenderPassHints {
+     render_area: Option<[u32; 4]>,
+     prefer_own_inputs: bool,
++    uninterrupted: bool,
+ }
+ 
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+@@ -4993,6 +4997,10 @@ struct RenderPassHints {
+ ///   unexpected non-render op, or malformed/unterminated stream is encountered.
+ /// - `prefer_own_inputs`: whether any draw runs with a pipeline whose `pipeline_uses_own_inputs`
+ ///   reports static colour-attachment in-place reads (`[[color(n)]]`).
++/// - `uninterrupted`: whether the pass ends cleanly at `ENCODER_END` with at most one non-mesh
++///   draw and no barrier, fence, store/resolve change, visibility mode change, tile dispatch,
++///   indirect command buffer, or unexpected non-render op (all draw-0 hazards run before the
++///   rendering begins, so such a pass cannot interrupt after emitting inline `DONT_CARE` stores).
+ fn render_pass_hints(
+     mut ops: &[u8],
+     mut pipeline_uses_own_inputs: impl FnMut(u64) -> bool,
+@@ -5002,11 +5010,14 @@ fn render_pass_hints(
+     let mut bounds: Option<[u32; 4]> = None;
+     let mut pipeline_fetches = false;
+     let mut prefer_own_inputs = false;
++    let mut uninterrupted = true;
++    let mut draw_count = 0usize;
+     while !ops.is_empty() {
+         let Some((tag, body, len)) = next_op(ops) else {
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs,
++                uninterrupted: false,
+             };
+         };
+         if tag == RGFX_OP_ENCODER_END {
+@@ -5020,6 +5031,7 @@ fn render_pass_hints(
+             return RenderPassHints {
+                 render_area,
+                 prefer_own_inputs,
++                uninterrupted: uninterrupted && draw_count <= 1,
+             };
+         }
+         if matches!(
+@@ -5038,12 +5050,20 @@ fn render_pass_hints(
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs,
++                uninterrupted: false,
+             };
+         }
++        if uninterrupted && render::interrupts_or_changes_pass(tag) {
++            uninterrupted = false;
++        }
+         match render::classify_pass_op(tag, body) {
+             render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
+             render::PassOp::SetPipeline(id) => pipeline_fetches = pipeline_uses_own_inputs(id),
+             render::PassOp::Draw => {
++                draw_count = draw_count.saturating_add(1);
++                if draw_count > 1 {
++                    uninterrupted = false;
++                }
+                 if pipeline_fetches {
+                     prefer_own_inputs = true;
+                 }
+@@ -5063,6 +5083,7 @@ fn render_pass_hints(
+                 }
+             }
+             render::PassOp::UnboundedDraw => {
++                uninterrupted = false;
+                 if pipeline_fetches {
+                     prefer_own_inputs = true;
+                 }
+@@ -5071,10 +5092,11 @@ fn render_pass_hints(
+             render::PassOp::Unbounded => scissor_valid = false,
+             render::PassOp::Other => {}
+         }
+-        if !scissor_valid && prefer_own_inputs {
++        if !scissor_valid && prefer_own_inputs && !uninterrupted {
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs: true,
++                uninterrupted: false,
+             };
+         }
+         ops = &ops[len..];
+@@ -5082,6 +5104,7 @@ fn render_pass_hints(
+     RenderPassHints {
+         render_area: None,
+         prefer_own_inputs,
++        uninterrupted: false,
+     }
+ }
+ 
+@@ -17002,6 +17025,7 @@ mod tests {
+             RenderPassHints {
+                 render_area: Some([10, 20, 60, 70]),
+                 prefer_own_inputs: true,
++                uninterrupted: false,
+             }
+         );
+         let mixed_unbounded = [set_pipe(1), draw(), set_pipe(2), draw(), end.clone()].concat();
+@@ -17010,6 +17034,7 @@ mod tests {
+             RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs: true,
++                uninterrupted: false,
+             }
+         );
+         let bound_without_draw = [set_pipe(1), draw(), set_pipe(2), end.clone()].concat();
+@@ -17018,7 +17043,55 @@ mod tests {
+             RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs: false,
++                uninterrupted: true,
++            }
++        );
++
++        // uninterrupted: single draw (scissored or not, with metadata) is true; two draws,
++        // unterminated streams, non-render ops, and barrier/store/resolve/fence/tile/ICB/mesh ops
++        // are false.
++        let one_scissored = [set_pipe(1), scissor(10, 20, 30, 40), draw(), end.clone()].concat();
++        assert_eq!(
++            render_pass_hints(&one_scissored, |_| false),
++            RenderPassHints {
++                render_area: Some([10, 20, 30, 40]),
++                prefer_own_inputs: false,
++                uninterrupted: true,
+             }
+         );
++        let one_with_meta = [
++            op(RGFX_OP_SURFACE_USE, &[0; 16]),
++            set_pipe(1),
++            draw(),
++            end.clone(),
++        ]
++        .concat();
++        assert!(render_pass_hints(&one_with_meta, |_| false).uninterrupted);
++        assert!(!render_pass_hints(&unterminated, |_| false).uninterrupted);
++        assert!(!render_pass_hints(&unexpected_non_render, |_| false).uninterrupted);
++        for tag in [
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
++            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS,
++            RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_UPDATE_FENCE,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_WAIT_FOR_FENCE,
++            RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE,
++            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
++            reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS,
++        ] {
++            let ops = [set_pipe(1), draw(), op(tag, &[0; 24]), end.clone()].concat();
++            assert!(
++                !render_pass_hints(&ops, |_| false).uninterrupted,
++                "tag {tag:#x} must disqualify uninterrupted"
++            );
++        }
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 8ebec6d1e1f501ee9f0d7092ae588092bd15903e..3a9a8e3840c218e949a3dee0d8569d7ea0cdf068 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -414,6 +414,35 @@ pub(crate) fn draws(tag: u16) -> bool {
+     )
+ }
+ 
++/// Whether render op `tag` can change store/resolve actions, introduce a barrier or fence, run
++/// multiple/indirect draws, or otherwise prevent proving a single-draw pass uninterrupted.
++pub(super) fn interrupts_or_changes_pass(tag: u16) -> bool {
++    matches!(
++        tag,
++        RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE
++            | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION
++            | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION
++            | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION
++            | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS
++            | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS
++            | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS
++            | RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
++            | RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE
++            | RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE
++            | RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE
++            | RGFX_OP_RENDER_UPDATE_FENCE
++            | RGFX_OP_RENDER_WAIT_FOR_FENCE
++            | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
++            | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
++            | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
++            | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
++            | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
++            | RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS
++            | RGFX_OP_RENDER_DRAW_MESH_THREADS
++            | RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT
++    )
++}
++
+ /// The objects render op `tag` names, read from its body `payload` with the types [`decode_op`]
+ /// reads it with, for a walk to find them in its view of the table before it reaches them
+ /// (`cmdbuf`'s `find_named`), as `compute::names` reads a compute op's: each id but nil goes to
